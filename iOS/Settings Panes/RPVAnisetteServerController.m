@@ -198,8 +198,7 @@
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section == 1) {
-        [RPVRemoteAnisetteProvider resetStoredStateForCurrentServer];
-        [self.navigationController popViewControllerAnimated:YES];
+        [self _confirmReset];
         return;
     }
     NSString *value = self.options[indexPath.row][@"value"];
@@ -209,6 +208,25 @@
     }
     self.selectionHandler(self, value);
     [tableView reloadData];
+}
+
+- (void)_confirmReset {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Reset Anisette?"
+                                                                   message:@"ReProvision will create a new device identity with the selected server."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        [RPVRemoteAnisetteProvider resetStoredStateForCurrentServer];
+
+        UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Anisette Reset"
+                                                                      message:@"A new identity will be created when you sign in."
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *ok) {
+            [self.navigationController popViewControllerAnimated:YES];
+        }]];
+        [self presentViewController:done animated:YES completion:nil];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)_promptForCustomServer {
