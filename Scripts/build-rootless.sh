@@ -75,6 +75,16 @@ if [ "$actual_rmessage_sha256" != "$RMESSAGE_NIB_SHA256" ]; then
 	exit 1
 fi
 
+# The ldid2 binary bundled with this project predates arm64e-era CoreTrust. It
+# emits a CodeDirectory v=20001 signature without DER entitlements, which newer 
+# iOS versions reject at exec time with errno 85 ("Bad executable"). The Xcode build
+# phases and the re-signing step below both use this current ldid instead.
+ROOTLESS_LDID=${ROOTLESS_LDID:-$(command -v ldid || true)}
+if [ -z "$ROOTLESS_LDID" ] || [ ! -x "$ROOTLESS_LDID" ]; then
+	echo "A current ldid is required to create an iOS 17-compatible package." >&2
+	exit 1
+fi
+
 cd "$PROJECT_DIR"
 
 if [ ! -f Pods/Manifest.lock ]; then
@@ -102,22 +112,14 @@ THEOS="$THEOS_ROOT" \
 xcodebuild -quiet -project ReProvision.xcodeproj -target iOS -configuration Release \
 	-sdk iphoneos $COMMON_SETTINGS EXCLUDED_SOURCE_FILE_NAMES="$EXCLUDED_RESOURCES" \
 	ROOTLESS_PACKAGE=1 ROOTLESS_RESOURCE_APP="$RESOURCE_APP" \
-	ROOTLESS_RMESSAGE_NIB="$RMESSAGE_NIB" iOSOpenDevPath="$THEOS_ROOT" build
+	ROOTLESS_RMESSAGE_NIB="$RMESSAGE_NIB" ROOTLESS_LDID="$ROOTLESS_LDID" \
+	iOSOpenDevPath="$THEOS_ROOT" build
 
 cp "$RMESSAGE_NIB" "$PROJECT_DIR/iOS/RootlessPackage/var/jb/Applications/ReProvision.app/RMessageView.nib"
 cp "$PROJECT_DIR/Pods/RMessage/RMessage/Assets/RMessageDefaultDesign.json" \
 	"$PROJECT_DIR/iOS/RootlessPackage/var/jb/Applications/ReProvision.app/RMessageDefaultDesign.json"
 
-# The ldid2 binary bundled with this project predates arm64e-era CoreTrust. It
-# emits a CodeDirectory v=20001 signature without DER entitlements, which iOS
-# 17 rejects at exec time with errno 85 ("Bad executable"). Re-sign every
-# packaged executable with a current ldid before building the rootless .deb.
-ROOTLESS_LDID=${ROOTLESS_LDID:-$(command -v ldid || true)}
-if [ -z "$ROOTLESS_LDID" ] || [ ! -x "$ROOTLESS_LDID" ]; then
-	echo "A current ldid is required to create an iOS 17-compatible package." >&2
-	exit 1
-fi
-
+# Sign every packaged executable once more before building the rootless .deb.
 APP_DIR="$PROJECT_DIR/iOS/RootlessPackage/var/jb/Applications/ReProvision.app"
 DAEMON_PATH="$PROJECT_DIR/iOS/RootlessPackage/var/jb/usr/libexec/reprovisiond"
 "$ROOTLESS_LDID" -S"$PROJECT_DIR/Shared/entitlements.xml" "$APP_DIR/PlugIns/Share.appex/Share"
