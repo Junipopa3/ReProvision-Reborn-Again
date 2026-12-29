@@ -338,7 +338,7 @@
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        [RPVRemoteAnisetteProvider resetStoredStateForCurrentServer];
+        [RPVRemoteAnisetteProvider resetStoredIdentity];
 
         UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Anisette Reset"
                                                                       message:@"Sign out and sign in again to use the new identity."

@@ -140,8 +140,30 @@
 - (void)authenticateWithUsername:(NSString*)username password:(NSString*)password withCompletion:(void(^)(NSError *error, NSString *userIdentity, NSString *gsToken))completion {
     [self _authenticateWithUsername:username
                            password:password
+             remainingNewIdentities:5
+                         completion:completion];
+}
+
+// Apple refuses some anisette identities outright (-29004), before it looks at the password,
+// and keeps refusing the same one. Replace it and try again.
+- (void)_authenticateWithUsername:(NSString *)username
+                          password:(NSString *)password
+            remainingNewIdentities:(NSUInteger)remaining
+                        completion:(void(^)(NSError *error, NSString *userIdentity, NSString *gsToken))completion {
+    [self _authenticateWithUsername:username
+                           password:password
               allowIdentityRecovery:YES
-                     withCompletion:completion];
+                     withCompletion:^(NSError *error, NSString *userIdentity, NSString *gsToken) {
+        if (error.code != -29004 || remaining == 0 || ![self _usesRemoteAnisette]) {
+            completion(error, userIdentity, gsToken);
+            return;
+        }
+        [RPVRemoteAnisetteProvider resetStoredIdentity];
+        [self _authenticateWithUsername:username
+                               password:password
+                 remainingNewIdentities:remaining - 1
+                             completion:completion];
+    }];
 }
 
 - (void)prepareAnisetteWithCompletion:(void(^)(NSError *error))completion {

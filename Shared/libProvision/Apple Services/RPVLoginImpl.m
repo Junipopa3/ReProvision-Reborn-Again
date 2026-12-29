@@ -36,6 +36,7 @@ static const unsigned long long RPV2FADiagnosticsMaximumBytes = 512 * 1024;
 
 // Modern GrandSlam transport identity; based on AltSign PR #47.
 static NSString * const RPVGrandSlamUserAgent = @"AuthKit/1 (Macintosh; OS X 26.5.2) (com.apple.dt.Xcode/26.0)";
+static NSString * const RPVFallbackSerialNumber = @"C02000000000";
 static const NSUInteger RPVGrandSlamMaximumAttempts = 3;
 static const NSTimeInterval RPVGrandSlamRequestBudget = 20.0;
 
@@ -843,12 +844,23 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
 }
 
 - (NSDictionary*)defaultRequestHeaders {
-    return @{
+    NSMutableDictionary *headers = [@{
         @"X-MMe-Client-Info": self.clientInfoOverride,
         @"Content-Type": @"text/x-xml-plist",
         @"User-Agent": self.userAgentOverride ?: RPVGrandSlamUserAgent,
         @"Accept": @"*/*"
-    };
+    } mutableCopy];
+    // GrandSlam answers -20970 to remote identities that do not say they are
+    // Xcode. Based on SideSign PR #14.
+    if (self.anisetteDataOverride.count > 0) {
+        [headers addEntriesFromDictionary:@{
+            @"X-Apple-Client-App-Name": @"Xcode",
+            @"X-Apple-I-Client-Bundle-Id": @"com.apple.dt.Xcode",
+            @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",
+            @"X-Apple-I-SRL-NO": RPVFallbackSerialNumber
+        }];
+    }
+    return headers;
 }
 
 - (NSMutableDictionary *)_grandSlamClientData {
@@ -859,6 +871,11 @@ static NSString *RPVNormalizedVerificationCode(NSString *code) {
     } mutableCopy];
     [clientData addEntriesFromDictionary:[self _anisetteData]];
     [clientData addEntriesFromDictionary:[self _deviceData]];
+    if (self.anisetteDataOverride.count > 0) {
+        // Same SideSign change: name the app and replace the "0" serial number.
+        clientData[@"capp"] = @"Xcode";
+        clientData[@"X-Apple-I-SRL-NO"] = RPVFallbackSerialNumber;
+    }
     if (RPVNativeAuthCompatibilityEnabled()) {
         // Normalize routing info only in the plist body; header values stay strings.
         id original = clientData[@"X-Apple-I-MD-RINFO"];

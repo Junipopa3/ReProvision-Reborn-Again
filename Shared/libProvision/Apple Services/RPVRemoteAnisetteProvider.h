@@ -79,10 +79,10 @@ extern NSString *const RPVAnisetteDefaultServer;
 + (NSString *)defaultServerValue;
 
 /**
- Discards the ADI identity stored for the current server, so the next sign-in
- provisions a new one. Existing Apple ID sessions stop working afterwards.
+ Discards the local UUID and every server's ADI provisioning, so the next sign-in
+ uses a new identity. Existing Apple ID sessions stop working afterwards.
  */
-+ (void)resetStoredStateForCurrentServer;
++ (void)resetStoredIdentity;
 
 - (void)fetchAnisetteDataWithCompletion:(void (^)(NSDictionary<NSString *, NSString *> * _Nullable headers,
                                                    NSError * _Nullable error))completion;

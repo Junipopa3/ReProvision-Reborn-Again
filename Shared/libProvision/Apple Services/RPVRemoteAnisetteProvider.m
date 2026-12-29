@@ -1,4 +1,5 @@
 #import "RPVRemoteAnisetteProvider.h"
+#import "RPVLoginImpl.h"
 
 #import <corecrypto/ccdigest.h>
 #import <corecrypto/ccsha2.h>
@@ -13,6 +14,10 @@ NSString *const RPVAnisetteDefaultServer = @"ani3.stikstore.app";
 
 // Must match RPVGrandSlamUserAgent in RPVLoginImpl.m.
 static NSString *const RPVGrandSlamUserAgent = @"AuthKit/1 (Macintosh; OS X 26.5.2) (com.apple.dt.Xcode/26.0)";
+
+// Apple drops the connection (-1005) on provisioning requests that claim an old
+// CFNetwork, so this does not use the version the anisette server reports.
+static NSString *const RPVProvisioningUserAgent = @"akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0";
 
 static NSString *const RPVAnisetteErrorDomain = @"jp.soh.reprovision.anisette";
 static NSString *const RPVAnisetteUUIDKey = @"RPVAnisetteLocalUserUUID";
@@ -73,6 +78,27 @@ static NSString *RPVAnisetteRoutingInfoKey(NSString *serverURL) {
     return [NSString stringWithFormat:@"%@.%@", RPVAnisetteRoutingInfoKeyPrefix, RPVAnisetteServerStorageName(serverURL)];
 }
 
+// Debug Log entry for one anisette step. Only the host, status and error are
+// recorded: never headers, bodies or identity values.
+static void RPVAnisetteLog(NSString *step, NSURL *URL, NSURLResponse *response, NSError *error, NSDictionary *extra) {
+    NSMutableDictionary *fields = [NSMutableDictionary dictionaryWithDictionary:[RPVLoginImpl debugFieldsForError:error]];
+    fields[@"step"] = step;
+    fields[@"host"] = URL.host ?: @"";
+    if ([response isKindOfClass:NSHTTPURLResponse.class]) {
+        fields[@"http_status"] = @([(NSHTTPURLResponse *)response statusCode]);
+    }
+    // -1005 and friends only say what went wrong; these say at which layer.
+    for (NSString *key in @[@"_kCFStreamErrorDomainKey", @"_kCFStreamErrorCodeKey"]) {
+        if (error.userInfo[key]) fields[key] = error.userInfo[key];
+    }
+    NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+    if ([underlying isKindOfClass:NSError.class]) {
+        fields[@"underlying"] = [NSString stringWithFormat:@"%@ %ld", underlying.domain, (long)underlying.code];
+    }
+    if (extra) [fields addEntriesFromDictionary:extra];
+    [RPVLoginImpl logDebugEvent:@"anisette.step" fields:fields];
+}
+
 static NSString *RPVSHA256String(NSString *string) {
     NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
     const struct ccdigest_info *digestInfo = ccsha256_di();
@@ -84,6 +110,83 @@ static NSString *RPVSHA256String(NSString *string) {
         [result appendFormat:@"%02X", digest[index]];
     }
     return result;
+}
+
+// Sends Apple's first provisioning request in several ways after it failed, so one
+// Debug Log shows which of them gets through. Every try uses a throwaway identity
+// and its answer is only logged, never used. Runs once per app launch.
+static void RPVAnisetteProbeApple(NSString *serverClientInfo, id<NSURLSessionDelegate> delegate, void (^done)(void)) {
+    static BOOL probed = NO;
+    @synchronized (RPVAnisetteErrorDomain) {
+        if (probed || ![RPVLoginImpl diagnosticsEnabled]) { done(); return; }
+        probed = YES;
+    }
+
+    NSString *oldUA = @"akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0";
+    NSString *newUA = RPVProvisioningUserAgent;
+    NSString *newClient = @"<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+    NSString *client = serverClientInfo ?: newClient;
+    // The headers isideload (iLoader) sends.
+    NSDictionary *isideload = @{ @"Accept": @"text/x-xml-plist",
+                                 @"X-Apple-Client-App-Name": @"Xcode",
+                                 @"X-Apple-I-Client-Bundle-Id": @"com.apple.dt.Xcode",
+                                 @"X-Xcode-Version": @"27.0 (27A5218g)",
+                                 @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",
+                                 @"X-Apple-I-SRL-NO": @"C02000000000" };
+    NSArray<NSDictionary *> *variants = @[
+        @{@"name": @"lookup", @"client": client, @"ua": oldUA},
+        @{@"name": @"same_new_session", @"client": client, @"ua": newUA},
+        @{@"name": @"old_ua", @"client": client, @"ua": oldUA},
+        @{@"name": @"new_client", @"client": newClient, @"ua": newUA},
+        @{@"name": @"isideload", @"client": newClient, @"ua": newUA, @"headers": isideload},
+        @{@"name": @"tls12", @"client": client, @"ua": newUA, @"tls12": @YES},
+    ];
+
+    __block void (^next)(NSUInteger) = nil;
+    next = [^(NSUInteger index) {
+        if (index >= variants.count) {
+            done();
+            next = nil; // Releases this block, so nothing may follow it.
+            return;
+        }
+        NSDictionary *variant = variants[index];
+        BOOL lookup = [variant[@"name"] isEqualToString:@"lookup"];
+        NSURL *URL = [NSURL URLWithString:lookup ? @"https://gsa.apple.com/grandslam/GsService2/lookup" :
+                      @"https://gsa.apple.com/grandslam/MidService/startMachineProvisioning"];
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:URL];
+        NSString *UUID = [NSUUID UUID].UUIDString;
+        if (!lookup) {
+            request.HTTPMethod = @"POST";
+            request.HTTPBody = [NSPropertyListSerialization dataWithPropertyList:@{ @"Header": @{}, @"Request": @{} }
+                                                                          format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+            [request setValue:@"text/x-xml-plist" forHTTPHeaderField:@"Content-Type"];
+            [request setValue:RPVSHA256String(UUID) forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+            [request setValue:UUID forHTTPHeaderField:@"X-Mme-Device-Id"];
+            [request setValue:NSLocale.currentLocale.countryCode forHTTPHeaderField:@"X-MMe-Country"];
+        }
+        [request setValue:@"en_US" forHTTPHeaderField:@"Accept-Language"];
+        [request setValue:variant[@"ua"] forHTTPHeaderField:@"User-Agent"];
+        [request setValue:variant[@"client"] forHTTPHeaderField:@"X-MMe-Client-Info"];
+        [variant[@"headers"] enumerateKeysAndObjectsUsingBlock:^(NSString *name, NSString *value, BOOL *stop) {
+            [request setValue:value forHTTPHeaderField:name];
+        }];
+
+        NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        configuration.timeoutIntervalForRequest = 15.0;
+        configuration.timeoutIntervalForResource = 15.0;
+        if (variant[@"tls12"]) {
+            if (@available(iOS 13.0, *)) configuration.TLSMaximumSupportedProtocolVersion = tls_protocol_version_TLSv12;
+        }
+        NSURLSession *session = [NSURLSession sessionWithConfiguration:configuration delegate:delegate delegateQueue:nil];
+        [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSData *marker = [@"<key>spim</key>" dataUsingEncoding:NSUTF8StringEncoding];
+            BOOL gotSPIM = data.length > 0 && [data rangeOfData:marker options:0 range:NSMakeRange(0, data.length)].location != NSNotFound;
+            RPVAnisetteLog(@"probe", URL, response, error, @{@"variant": variant[@"name"], @"got_spim": @(gotSPIM)});
+            next(index + 1);
+        }] resume];
+        [session finishTasksAndInvalidate];
+    } copy];
+    next(0);
 }
 
 @interface RPVRemoteAnisetteProvider () <NSURLSessionWebSocketDelegate>
@@ -341,11 +444,15 @@ static NSString *RPVSHA256String(NSString *string) {
     return [selection isEqual:RPVAnisetteAuthKitValue];
 }
 
-+ (void)resetStoredStateForCurrentServer {
-    NSString *serverURL = [self currentServerURL];
++ (void)resetStoredIdentity {
+    // Apple can refuse the UUID itself (-29004), so it is replaced too. Every server's
+    // provisioning is bound to it, so all of that goes with it.
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults removeObjectForKey:RPVAnisetteProvisioningKey(serverURL)];
-    [defaults removeObjectForKey:RPVAnisetteRoutingInfoKey(serverURL)];
+    for (NSString *key in defaults.dictionaryRepresentation.allKeys) {
+        if ([key hasPrefix:RPVAnisetteProvisioningKeyPrefix] || [key hasPrefix:RPVAnisetteRoutingInfoKeyPrefix])
+            [defaults removeObjectForKey:key];
+    }
+    [defaults setObject:[NSUUID UUID].UUIDString forKey:RPVAnisetteUUIDKey];
     [defaults synchronize];
     [[NSNotificationCenter defaultCenter] postNotificationName:RPVAnisetteStateDidResetNotification object:nil];
 }
@@ -353,6 +460,9 @@ static NSString *RPVSHA256String(NSString *string) {
 - (void)storedStateDidReset:(NSNotification *)notification {
     @synchronized (self) {
         // Reload everything for the current server on the next request.
+        NSString *uuidString = [[NSUserDefaults standardUserDefaults] stringForKey:RPVAnisetteUUIDKey];
+        self.localUserUUID = [[NSUUID alloc] initWithUUIDString:uuidString];
+        self.localUserID = RPVSHA256String(uuidString);
         self.serverURL = nil;
         self.cachedProvisioningInfo = nil;
         self.cachedRoutingInfo = nil;
@@ -400,6 +510,7 @@ static NSString *RPVSHA256String(NSString *string) {
 - (void)URLSession:(NSURLSession *)session
       webSocketTask:(NSURLSessionWebSocketTask *)webSocketTask
  didOpenWithProtocol:(NSString *)protocol API_AVAILABLE(ios(13.0)) {
+    RPVAnisetteLog(@"socket.open", webSocketTask.originalRequest.URL, webSocketTask.response, nil, nil);
     [self finishOpeningWebSocketTask:webSocketTask error:nil];
 }
 
@@ -411,10 +522,32 @@ static NSString *RPVSHA256String(NSString *string) {
     [self finishOpeningWebSocketTask:webSocketTask error:error];
 }
 
+// How far a request to Apple got: whether it was sent, over which connection.
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics {
+    if (![task.originalRequest.URL.host isEqualToString:@"gsa.apple.com"]) return;
+    NSURLSessionTaskTransactionMetrics *transaction = metrics.transactionMetrics.lastObject;
+    NSMutableDictionary *details = [@{
+        @"protocol": transaction.networkProtocolName ?: @"",
+        @"reused_connection": @(transaction.isReusedConnection),
+        @"proxy": @(transaction.isProxyConnection),
+        @"tls_done": @(transaction.secureConnectionEndDate != nil),
+        @"request_sent": @(transaction.requestEndDate != nil),
+        @"response_started": @(transaction.responseStartDate != nil),
+        @"duration_ms": @((long)(metrics.taskInterval.duration * 1000.0))
+    } mutableCopy];
+    if (@available(iOS 13.0, *)) {
+        details[@"tls_version"] = transaction.negotiatedTLSProtocolVersion ?: @0;
+    }
+    RPVAnisetteLog(@"apple.connection", task.originalRequest.URL, nil, nil, details);
+}
+
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
     if (error && [task isKindOfClass:[NSURLSessionWebSocketTask class]]) {
+        RPVAnisetteLog(@"socket.failed", task.originalRequest.URL, task.response, error, nil);
         [self finishOpeningWebSocketTask:(NSURLSessionWebSocketTask *)task error:error];
     }
 }
@@ -444,6 +577,7 @@ didCompleteWithError:(NSError *)error {
         NSError *timeout = [NSError errorWithDomain:NSURLErrorDomain
                                                code:NSURLErrorTimedOut
                                            userInfo:@{NSLocalizedDescriptionKey: @"The anisette provisioning socket timed out"}];
+        RPVAnisetteLog(@"socket.timeout", components.URL, task.response, timeout, nil);
         [self finishOpeningWebSocketTask:task error:timeout];
         if (task.state == NSURLSessionTaskStateRunning) {
             [task cancelWithCloseCode:NSURLSessionWebSocketCloseCodeGoingAway reason:nil];
@@ -465,6 +599,7 @@ didCompleteWithError:(NSError *)error {
 
     NSURL *URL = [NSURL URLWithString:[self.serverURL stringByAppendingString:@"/v3/client_info"]];
     [[self.session dataTaskWithURL:URL completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        RPVAnisetteLog(@"client_info", URL, response, error, nil);
         if (error || !data || [(NSHTTPURLResponse *)response statusCode] != 200) {
             completion(error ?: RPVAnisetteError(1, @"Could not fetch anisette client information"));
             return;
@@ -502,7 +637,7 @@ didCompleteWithError:(NSError *)error {
     request.HTTPBody = bodyData;
     [request setValue:@"text/x-xml-plist" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"en_US" forHTTPHeaderField:@"Accept-Language"];
-    [request setValue:@"akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:RPVProvisioningUserAgent forHTTPHeaderField:@"User-Agent"];
     [request setValue:self.localUserID forHTTPHeaderField:@"X-Apple-I-MD-LU"];
     [request setValue:self.clientInfo forHTTPHeaderField:@"X-MMe-Client-Info"];
     [request setValue:self.localUserUUID.UUIDString forHTTPHeaderField:@"X-Mme-Device-Id"];
@@ -512,8 +647,15 @@ didCompleteWithError:(NSError *)error {
     }
 
     [[self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSString *step = [@"apple." stringByAppendingString:request.URL.lastPathComponent];
+        RPVAnisetteLog(step, request.URL, response, error, nil);
         if (error || !data || [(NSHTTPURLResponse *)response statusCode] != 200) {
-            completion(nil, error ?: RPVAnisetteError(3, @"Apple anisette provisioning was unavailable"));
+            NSError *failure = error ?: RPVAnisetteError(3, @"Apple anisette provisioning was unavailable");
+            if ([step isEqualToString:@"apple.startMachineProvisioning"]) {
+                RPVAnisetteProbeApple(self.clientInfo, self, ^{ completion(nil, failure); });
+                return;
+            }
+            completion(nil, failure);
             return;
         }
 
@@ -524,6 +666,8 @@ didCompleteWithError:(NSError *)error {
         NSDictionary *operationResponse = root[@"Response"];
         NSInteger resultCode = [operationResponse[@"Status"][@"ec"] integerValue];
         if (![operationResponse isKindOfClass:[NSDictionary class]] || resultCode != 0) {
+            RPVAnisetteLog(step, request.URL, response, error,
+                           @{@"apple_ec": @(resultCode), @"has_response": @([operationResponse isKindOfClass:NSDictionary.class])});
             completion(nil, error ?: RPVAnisetteError(resultCode ?: 4, @"Apple rejected anisette provisioning"));
             return;
         }
@@ -535,11 +679,16 @@ didCompleteWithError:(NSError *)error {
                       completion:(void (^)(NSDictionary *JSON, NSError *error))completion API_AVAILABLE(ios(13.0)) {
     [task receiveMessageWithCompletionHandler:^(NSURLSessionWebSocketMessage *message, NSError *error) {
         if (error || !message) {
+            RPVAnisetteLog(@"socket.receive", task.originalRequest.URL, task.response, error,
+                           @{@"close_code": @(task.closeCode)});
             completion(nil, error ?: RPVAnisetteError(5, @"The anisette provisioning session ended early"));
             return;
         }
         NSData *data = message.data ?: [message.string dataUsingEncoding:NSUTF8StringEncoding];
         NSDictionary *JSON = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&error] : nil;
+        id result = [JSON isKindOfClass:[NSDictionary class]] ? JSON[@"result"] : nil;
+        RPVAnisetteLog(@"socket.message", task.originalRequest.URL, nil, nil,
+                       @{@"result": [result isKindOfClass:NSString.class] ? result : @"missing"});
         completion([JSON isKindOfClass:[NSDictionary class]] ? JSON : nil,
                    JSON ? nil : (error ?: RPVAnisetteError(6, @"The anisette provider returned invalid data")));
     }];
@@ -556,7 +705,10 @@ didCompleteWithError:(NSError *)error {
     }
     NSString *string = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     [task sendMessage:[[NSURLSessionWebSocketMessage alloc] initWithString:string]
-    completionHandler:completion];
+    completionHandler:^(NSError *sendError) {
+        if (sendError) RPVAnisetteLog(@"socket.send", task.originalRequest.URL, task.response, sendError, nil);
+        completion(sendError);
+    }];
 }
 
 - (BOOL)message:(NSDictionary *)message hasResult:(NSString *)result {
@@ -718,6 +870,7 @@ didCompleteWithError:(NSError *)error {
     [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
 
     [[self.session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        RPVAnisetteLog(@"get_headers", URL, response, error, nil);
         if (error || !data || [(NSHTTPURLResponse *)response statusCode] != 200) {
             completion(nil, error ?: RPVAnisetteError(15, @"Could not generate anisette headers"));
             return;
@@ -725,6 +878,8 @@ didCompleteWithError:(NSError *)error {
         NSDictionary *JSON = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
         if ([JSON isKindOfClass:[NSDictionary class]] && [self message:JSON hasResult:@"GetHeadersError"]) {
             NSString *message = [JSON[@"message"] isKindOfClass:[NSString class]] ? JSON[@"message"] : @"unknown error";
+            RPVAnisetteLog(@"get_headers.rejected", URL, response, nil,
+                           @{@"server_message": [message substringToIndex:MIN(message.length, (NSUInteger)200)]});
             // The server no longer accepts this identity, e.g. after it changed
             // the device it emulates. Based on isideload's -45061 handling.
             if ([message containsString:@"-45061"]) {
@@ -809,6 +964,9 @@ didCompleteWithError:(NSError *)error {
                                       completion:(void (^)(NSDictionary<NSString *, NSString *> *headers,
                                                            NSError *error))completion {
     [self fetchAnisetteDataOnceWithCompletion:^(NSDictionary<NSString *,NSString *> *headers, NSError *error) {
+        RPVAnisetteLog(@"fetch.result", [NSURL URLWithString:self.serverURL], nil, error,
+                       @{@"succeeded": @(headers.count > 0 && !error), @"attempts_left": @(attempts - 1)});
+
         // A rejected identity must not be silently replaced while pinned.
         BOOL identityRejected = [error.domain isEqualToString:RPVAnisetteErrorDomain] &&
                                 error.code == RPVAnisetteIdentityRejectedError;

@@ -474,8 +474,10 @@ andCompletionHandler:(void (^)(NSError *, NSDictionary *))completionHandler {
 }
 
 // Apple drops connections from an address it has temporarily blocked, so another network
-// usually gets through.
-static NSString *RPVLoginNetworkNote(NSError *error) {
+// usually gets through. -29004 is Apple refusing the anisette data before it checks the password.
+static NSString *RPVLoginErrorNote(NSError *error) {
+    if (error.code == -29004)
+        return @"\nApple refused the sign-in data, not your password. Wait a few minutes and sign in again, or choose another anisette server.";
     if (![error.domain isEqualToString:NSURLErrorDomain] || error.code != NSURLErrorNetworkConnectionLost)
         return @"";
     return @"\nTry another Wi-Fi network or use cellular data?";
@@ -497,7 +499,7 @@ static NSString *RPVLoginNetworkNote(NSError *error) {
                 [resultDictionary setObject:@"appSpecificRequired" forKey:@"reason"];
             } else {
                 if (![error.localizedDescription isEqualToString:@""]) {
-                    [resultDictionary setObject:[NSString stringWithFormat:@"%@ (%ld)%@", error.localizedDescription, (long)error.code, RPVLoginNetworkNote(error)] forKey:@"userString"];
+                    [resultDictionary setObject:[NSString stringWithFormat:@"%@ (%ld)%@", error.localizedDescription, (long)error.code, RPVLoginErrorNote(error)] forKey:@"userString"];
                 } else {
                     [resultDictionary setObject:[NSString stringWithFormat:@"Unknown error occurred (%ld)", (long)error.code] forKey:@"userString"];
                 }
@@ -523,7 +525,7 @@ static NSString *RPVLoginNetworkNote(NSError *error) {
 
 - (void)requestTwoFactorLoginCodeWithCompletionHandler:(void (^)(NSError *))completion {
     [self.authentication requestLoginCodeWithCompletion:^(NSError *error) {
-        NSString *note = RPVLoginNetworkNote(error);
+        NSString *note = RPVLoginErrorNote(error);
         if (note.length > 0) {
             NSString *message = [error.localizedDescription stringByAppendingString:note];
             error = [NSError errorWithDomain:error.domain code:error.code userInfo:@{NSLocalizedDescriptionKey: message}];
@@ -546,7 +548,7 @@ static NSString *RPVLoginNetworkNote(NSError *error) {
                 [resultDictionary setObject:@"incorrectCredentials" forKey:@"reason"];
             } else {
                 if (![error.localizedDescription isEqualToString:@""]) {
-                    [resultDictionary setObject:[NSString stringWithFormat:@"%@ (%ld)%@", error.localizedDescription, (long)error.code, RPVLoginNetworkNote(error)] forKey:@"userString"];
+                    [resultDictionary setObject:[NSString stringWithFormat:@"%@ (%ld)%@", error.localizedDescription, (long)error.code, RPVLoginErrorNote(error)] forKey:@"userString"];
                 } else {
                     [resultDictionary setObject:[NSString stringWithFormat:@"Unknown error occurred (%ld)", (long)error.code] forKey:@"userString"];
                 }
@@ -580,7 +582,7 @@ static NSString *RPVLoginNetworkNote(NSError *error) {
                 [resultDictionary setObject:@"incorrectCredentials" forKey:@"reason"];
             } else {
                 if (![error.localizedDescription isEqualToString:@""]) {
-                    [resultDictionary setObject:[NSString stringWithFormat:@"%@ (%ld)%@", error.localizedDescription, (long)error.code, RPVLoginNetworkNote(error)] forKey:@"userString"];
+                    [resultDictionary setObject:[NSString stringWithFormat:@"%@ (%ld)%@", error.localizedDescription, (long)error.code, RPVLoginErrorNote(error)] forKey:@"userString"];
                 } else {
                     [resultDictionary setObject:[NSString stringWithFormat:@"Unknown error occurred (%ld)", (long)error.code] forKey:@"userString"];
                 }
